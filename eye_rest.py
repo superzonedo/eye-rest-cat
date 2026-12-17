@@ -12,6 +12,8 @@
 import os
 import sys
 import json
+import time
+import ctypes
 import subprocess
 
 import rumps
@@ -42,13 +44,15 @@ DEFAULTS = {
     "work_hours_only": True,
     "allow_skip": True,
     "sound": True,
+    "idle_reset": True,       # 離開電腦一段時間後回來,重新計算循環
+    "idle_reset_sec": 5 * 60, # 沒碰滑鼠鍵盤多久算「離開」
 }
 
 if TEST:
     DEFAULTS.update({
         "eye_interval": 20, "move_interval": 45, "away_interval": 90,
         "eye_dur": 8, "move_dur": 10, "away_dur": 12,
-        "work_hours_only": False,
+        "work_hours_only": False, "idle_reset_sec": 15,
     })
 
 # 三層的中繼資料:(key, 中文名, icon 字元)
@@ -78,6 +82,27 @@ def save_config(cfg):
             json.dump(cfg, f, indent=2)
     except Exception:
         pass
+
+
+# --- 偵測使用者多久沒碰滑鼠/鍵盤(直接呼叫 CoreGraphics,免裝套件)----------
+try:
+    _cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    _idle_fn = _cg.CGEventSourceSecondsSinceLastEventType
+    _idle_fn.restype = ctypes.c_double
+    _idle_fn.argtypes = [ctypes.c_int32, ctypes.c_uint32]
+except Exception:
+    _idle_fn = None
+
+
+def idle_seconds():
+    """距離最後一次滑鼠/鍵盤操作的秒數;取不到時回傳 0(視為一直在用)。"""
+    if _idle_fn is None:
+        return 0.0
+    try:
+        # 1 = kCGEventSourceStateHIDSystemState, 0xFFFFFFFF = 任何輸入事件
+        return _idle_fn(1, 0xFFFFFFFF)
+    except Exception:
+        return 0.0
 
 
 def fmt(sec):
@@ -199,6 +224,8 @@ class EyeRest(rumps.App):
         self.proc = None
         self.fired = None  # 觸發休息的層 key
         self.prev_app = None
+        self.idle_away = False          # 使用者是否已離開電腦夠久
+        self.last_tick = time.time()    # 用來偵測電腦睡眠(計時器在睡眠中不會跑)
         self.reset_all_timers()
         ensure_meow()  # 第一次啟動時合成貓叫聲音檔
 
@@ -229,6 +256,12 @@ class EyeRest(rumps.App):
         sound_item.state = 1 if self.cfg["sound"] else 0
         self.sound_item = sound_item
 
+        idle_item = rumps.MenuItem(
+            f"離開電腦 {self.cfg['idle_reset_sec'] // 60} 分鐘就重新計時",
+            callback=self.toggle_idle_reset)
+        idle_item.state = 1 if self.cfg["idle_reset"] else 0
+        self.idle_item = idle_item
+
         self.menu = [
             self.status_item,
             None,
@@ -244,6 +277,7 @@ class EyeRest(rumps.App):
             ("看家時段", work_time_menu),
             skip_allow,
             sound_item,
+            idle_item,
             autostart,
             None,
             rumps.MenuItem("叫貓咪現在出來(測試)", callback=lambda _: self.start_break("eye")),
@@ -270,6 +304,10 @@ class EyeRest(rumps.App):
         return self.cfg["work_start"] <= h < self.cfg["work_end"]
 
     def tick(self, _):
+        now = time.time()
+        gap = now - self.last_tick
+        self.last_tick = now
+
         # 休息進行中:等子程序結束
         if self.in_break:
             if self.proc is not None and self.proc.poll() is not None:
@@ -277,6 +315,22 @@ class EyeRest(rumps.App):
             else:
                 self.title = "🐱 睡"
                 return
+
+        # 離開電腦夠久(螢幕關掉、闔上蓋子、人走開)→ 回來開始用時重新計算循環
+        if self.cfg["idle_reset"]:
+            limit = self.cfg["idle_reset_sec"]
+            # 電腦睡眠時計時器停住,醒來後兩次 tick 之間會有一大段空白
+            if gap >= limit:
+                self.idle_away = True
+            if idle_seconds() >= limit:
+                self.idle_away = True
+                self.title = "🐱 離"
+                self.refresh_menu()
+                return
+            if self.idle_away:
+                # 剛回來:眼睛已經休息夠了,三層全部重新開始
+                self.idle_away = False
+                self.reset_all_timers()
 
         if self.paused or not self.in_work_hours():
             self.title = "🐱 停" if self.paused else "🐱 眠"
@@ -391,6 +445,12 @@ class EyeRest(rumps.App):
         else:
             enable_autostart()
         item.state = 1 if autostart_enabled() else 0
+
+    def toggle_idle_reset(self, item):
+        self.cfg["idle_reset"] = not self.cfg["idle_reset"]
+        item.state = 1 if self.cfg["idle_reset"] else 0
+        self.idle_away = False
+        save_config(self.cfg)
 
     def toggle_sound(self, item):
         self.cfg["sound"] = not self.cfg["sound"]
